@@ -1,0 +1,6 @@
+target/
+*.jpg
+*.png
+*.mp4
+*.gif
+!assets/**

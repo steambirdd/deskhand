@@ -1,0 +1,172 @@
+use deskhand_core::{
+    Error, ErrorCode, Point, Result, WindowInfo,
+    protocol::{Direction, MouseButton},
+};
+use deskhand_input::MessageSpot;
+
+use super::{
+    by_pattern::by_pattern, click_choice::ClickOptions, done::Done, locate::locate_in_place, motion::Motion,
+    pointer::SHORTEST_DRAG, target::Prepared,
+};
+use crate::{call_scope::CallScope, cover, engine::Engine, overlay};
+
+pub(crate) const MESSAGE: &str = "message";
+
+pub(crate) struct Spot {
+    pub(crate) window: WindowInfo,
+    pub(crate) point: Point,
+    pub(crate) target: MessageSpot,
+}
+
+pub(crate) struct MessageDrag<'a> {
+    pub(crate) from: &'a Prepared,
+    pub(crate) to: &'a Prepared,
+    pub(crate) button: MouseButton,
+    pub(crate) glide_ms: Option<u64>,
+}
+
+pub(crate) fn spot(engine: &Engine, prepared: &Prepared, call: &CallScope) -> Result<Spot> {
+    let located = locate_in_place(engine, prepared, call)?;
+    spot_at(engine, &located.window, located.point, call)
+}
+
+pub(crate) fn click(engine: &Engine, prepared: &Prepared, options: ClickOptions, call: &CallScope) -> Result<Done> {
+    prepared.require_element("a background click")?;
+    let spot = spot(engine, prepared, call)?;
+    let note = click_spot(engine, &spot, options.button, options.count, call)?;
+    Ok(Done::by(MESSAGE).with_note(note))
+}
+
+pub(crate) fn click_spot(
+    engine: &Engine,
+    spot: &Spot,
+    button: MouseButton,
+    count: u8,
+    call: &CallScope,
+) -> Result<Option<String>> {
+    let check = || engine.guard.check_running(call);
+    let ((), note) =
+        by_pattern(engine, &spot.window, call, || deskhand_input::message_click(&spot.target, button, count, check))?;
+    overlay::click(engine, call, spot.point, count);
+    Ok(note)
+}
+
+pub(crate) fn scroll(
+    engine: &Engine,
+    prepared: &Prepared,
+    direction: Direction,
+    notches: u32,
+    call: &CallScope,
+) -> Result<Done> {
+    let spot = spot(engine, prepared, call)?;
+    let check = || engine.guard.check_running(call);
+    let ((), note) = by_pattern(engine, &spot.window, call, || {
+        deskhand_input::message_scroll(&spot.target, direction, notches, check)
+    })?;
+    overlay::scroll(engine, call, Some(spot.point));
+    Ok(Done::by(MESSAGE).with_note(note))
+}
+
+pub(crate) fn drag(engine: &Engine, drag: &MessageDrag<'_>, call: &CallScope) -> Result<Done> {
+    drag.from.require_element("a background drag")?;
+    let grab = spot(engine, drag.from, call)?;
+    let release = locate_in_place(engine, drag.to, call)?;
+    if release.window.hwnd != grab.window.hwnd {
+        return Err(across_windows(&grab.window, &release.window));
+    }
+    require_inside(&release.window, release.point)?;
+    let travel = Motion::start(engine, call).glide_duration(drag.glide_ms).max(SHORTEST_DRAG);
+    let check = || engine.guard.check_running(call);
+    let ((), note) = by_pattern(engine, &grab.window, call, || {
+        deskhand_input::message_drag(&grab.target, release.point, drag.button, travel, check)
+    })?;
+    overlay::drag(engine, call, grab.point, release.point, travel);
+    Ok(Done::by(MESSAGE).with_note(note))
+}
+
+fn spot_at(engine: &Engine, window: &WindowInfo, point: Point, call: &CallScope) -> Result<Spot> {
+    engine.guard.before_patterns(Some(window), call)?;
+    require_not_in_use(window)?;
+    require_inside(window, point)?;
+    let target = deskhand_input::message_spot(window.hwnd, point)?;
+    if !cover::same_program(window.pid, target.pid, deskhand_desktop::process_image_path) {
+        return Err(other_process(window, point));
+    }
+    Ok(Spot { window: window.clone(), point, target })
+}
+
+pub(crate) fn require_not_in_use(window: &WindowInfo) -> Result<()> {
+    if !window.foreground {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::NeedsUser,
+        format!(
+            "{} ({}) is the window the user is working in, so background mode sends it no window messages; target the app's own window (a ref, or a point with the img of its window screenshot) or drop background",
+            window.hwnd, window.process
+        ),
+    ))
+}
+
+fn require_inside(window: &WindowInfo, point: Point) -> Result<()> {
+    if window.rect.contains(point) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Obscured,
+        format!("{},{} is outside {}, so no window message can reach it there", point.x, point.y, window.hwnd),
+    ))
+}
+
+fn other_process(window: &WindowInfo, point: Point) -> Error {
+    Error::new(
+        ErrorCode::Denied,
+        format!(
+            "{},{} in {} belongs to a window of another process, and Deskhand only sends window messages to the target app",
+            point.x, point.y, window.hwnd
+        ),
+    )
+}
+
+fn across_windows(from: &WindowInfo, to: &WindowInfo) -> Error {
+    Error::invalid(format!(
+        "a background drag stays inside one window, but it starts in {} and ends in {}; drop background to drag between windows",
+        from.hwnd, to.hwnd
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use deskhand_core::Rect;
+
+    use super::*;
+    use crate::test_fixture::window;
+
+    #[test]
+    fn refusals_name_the_spot_and_the_window() {
+        let app = window(5, "capcut.exe", "CapCut", Rect::new(0, 0, 100, 100));
+        let other = other_process(&app, Point::new(10, 20));
+        assert_eq!(other.code, ErrorCode::Denied);
+        assert!(other.message.starts_with("10,20 in w5 belongs to a window of another process"), "{}", other.message);
+        let outside = require_inside(&app, Point::new(150, 20)).unwrap_err();
+        assert_eq!(outside.code, ErrorCode::Obscured);
+        assert!(require_inside(&app, Point::new(50, 50)).is_ok());
+        let elsewhere = window(6, "capcut.exe", "Export", Rect::new(0, 0, 10, 10));
+        let across = across_windows(&app, &elsewhere);
+        assert!(across.message.contains("starts in w5 and ends in w6"), "{}", across.message);
+    }
+
+    #[test]
+    fn the_window_the_user_is_in_gets_no_messages() {
+        let behind = window(5, "capcut.exe", "CapCut", Rect::new(0, 0, 100, 100));
+        assert!(require_not_in_use(&behind).is_ok());
+        let in_use = WindowInfo { foreground: true, ..window(7, "chrome.exe", "Video", Rect::new(0, 0, 100, 100)) };
+        let refused = require_not_in_use(&in_use).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NeedsUser);
+        assert!(
+            refused.message.starts_with("w7 (chrome.exe) is the window the user is working in"),
+            "{}",
+            refused.message
+        );
+    }
+}

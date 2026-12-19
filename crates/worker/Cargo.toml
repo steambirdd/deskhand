@@ -1,0 +1,27 @@
+[package]
+name = "deskhand-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+deskhand-core.workspace = true
+deskhand-win32.workspace = true
+deskhand-uia.workspace = true
+deskhand-capture.workspace = true
+deskhand-input.workspace = true
+deskhand-desktop.workspace = true
+deskhand-speech.workspace = true
+windows.workspace = true
+parking_lot.workspace = true
+base64.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+deskhand-fixture.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
